@@ -249,9 +249,15 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             drop(blob);
 
             // Remove blob from storage
-            self.context
+            match self
+                .context
                 .remove(&self.partition, Some(&section.to_be_bytes()))
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                Err(RError::BlobMissing(_, _)) => {}
+                Err(err) => return Err(Error::Runtime(err)),
+            }
             pruned = true;
 
             debug!(section, size, "pruned blob");
