@@ -18,7 +18,7 @@ use commonware_utils::channel::{
     mpsc::{self, error::TrySendError},
     oneshot,
 };
-use std::{collections::HashMap, fmt::Debug, time::SystemTime};
+use std::{collections::BTreeMap, fmt::Debug, time::SystemTime};
 use thiserror::Error;
 use tracing::debug;
 
@@ -51,7 +51,11 @@ enum Control<R: Receiver> {
 }
 
 /// Thread-safe routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
-type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
+///
+/// Ordered so that dropping the [Muxer] drops the senders, and so wakes the parked subchannel
+/// receivers, in an order fixed by the subchannels. A randomly-seeded hash map would wake them in
+/// a per-process order, breaking the bit-exact reproducibility of the deterministic runtime.
+type Routes<P> = BTreeMap<Channel, mpsc::Sender<Message<P>>>;
 
 /// A backup channel response, with a [SubSender] to respond, the [Channel] that wasn't registered,
 /// and the [Message] received.
@@ -89,7 +93,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Muxer<E, S, R> {
             receiver,
             mailbox_size,
             control_rx,
-            routes: HashMap::new(),
+            routes: BTreeMap::new(),
             backup: None,
         };
 
@@ -504,7 +508,7 @@ mod tests {
         Signer,
     };
     use commonware_macros::{select, test_traced};
-    use commonware_runtime::{deterministic, IoBuf, Quota, Runner, Supervisor as _};
+    use commonware_runtime::{deterministic, Clock, IoBuf, Quota, Runner, Supervisor as _};
     use commonware_utils::{ordered::Set, NZUsize};
     use std::{
         num::NonZeroU32,
@@ -1002,5 +1006,40 @@ mod tests {
             // Registering again should not return an error.
             handle.register(7).await.unwrap();
         });
+    }
+
+    #[test]
+    fn test_teardown_wakes_subchannels_deterministically() {
+        // Dropping the muxer drops every route's sender at once, waking each parked
+        // subchannel receiver. The runtime polls ready tasks in wake order (shuffled by
+        // the seed), so the routes must drop in an order fixed by the subchannels alone:
+        // any per-process ordering (e.g. a randomly-seeded hash map) makes two runs of the
+        // same seed diverge.
+        fn run(seed: u64) -> String {
+            deterministic::Runner::seeded(seed).start(|context| async move {
+                let mut oracle = start_network(context.child("network"));
+                let (sender, receiver) =
+                    oracle.control(pk(0)).register(0, TEST_QUOTA).await.unwrap();
+                let (mux, mut handle) =
+                    Muxer::new(context.child("mux"), sender, receiver, CAPACITY);
+                let mux = mux.start();
+                for subchannel in 0..32 {
+                    let (_, mut rx) = handle.register(subchannel).await.unwrap();
+                    context.child("subchannel").spawn(move |_| async move {
+                        assert!(rx.recv().await.is_err());
+                    });
+                }
+                // Park every receiver, then tear the muxer down under them.
+                context.sleep(Duration::from_millis(1)).await;
+                mux.abort();
+                assert!(mux.await.is_err());
+                // Let every receiver observe the closure.
+                context.sleep(Duration::from_millis(1)).await;
+                context.auditor().state()
+            })
+        }
+        for seed in 0..4 {
+            assert_eq!(run(seed), run(seed), "seed {seed} did not reproduce");
+        }
     }
 }
