@@ -52,9 +52,10 @@ enum Control<R: Receiver> {
 
 /// Thread-safe routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
 ///
-/// Ordered so that dropping the [Muxer] drops the senders, and so wakes the parked subchannel
-/// receivers, in an order fixed by the subchannels. A randomly-seeded hash map would wake them in
-/// a per-process order, breaking the bit-exact reproducibility of the deterministic runtime.
+/// Routes are kept in a `BTreeMap` so that dropping the [Muxer] closes the subchannels in the same
+/// order every time. Closing a subchannel wakes the task reading it, and the deterministic runtime
+/// schedules tasks in the order they wake up. A `HashMap` iterates in a different order in every
+/// process, so the same seed could produce different runs.
 type Routes<P> = BTreeMap<Channel, mpsc::Sender<Message<P>>>;
 
 /// A backup channel response, with a [SubSender] to respond, the [Channel] that wasn't registered,
@@ -1010,11 +1011,9 @@ mod tests {
 
     #[test]
     fn test_teardown_wakes_subchannels_deterministically() {
-        // Dropping the muxer drops every route's sender at once, waking each parked
-        // subchannel receiver. The runtime polls ready tasks in wake order (shuffled by
-        // the seed), so the routes must drop in an order fixed by the subchannels alone:
-        // any per-process ordering (e.g. a randomly-seeded hash map) makes two runs of the
-        // same seed diverge.
+        // Dropping the muxer closes every subchannel at once. The runtime polls the woken
+        // receivers in wake order (shuffled by the seed), so if the close order differs
+        // between two runs of the same seed, the runs diverge.
         fn run(seed: u64) -> String {
             deterministic::Runner::seeded(seed).start(|context| async move {
                 let mut oracle = start_network(context.child("network"));
